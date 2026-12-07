@@ -1,216 +1,250 @@
+mod crypto;
 mod index;
 mod protocol;
 mod wal;
+mod ws;
 
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
-use std::mem::size_of;
-use std::sync::{Arc, Mutex};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::TcpStream;
 use std::thread;
-use std::time::Instant;
 
-use index::{IndexEntry, MAX_INDEX_ENTRIES};
-use protocol::{SENSOR_FRAME_SIZE, SensorFrame};
-use wal::WalEngine;
+use crypto::websocket_accept;
+use index::MAX_INDEX_ENTRIES;
+use protocol::SensorFrame;
+use ws::WsServer;
 
-const WRITE_COUNT: u32 = 50_000;
-const THREAD_COUNT: u32 = 4;
-const WAL_PATH: &str = "data/prana.wal";
+const SERVER_ADDRESS: &str = "127.0.0.1:9001";
+const CLIENT_COUNT: u32 = 4;
+const VALID_FRAMES_PER_CLIENT: u64 = 2_500;
+const CORRUPT_INTERVAL: u64 = 20;
 
 fn main() -> io::Result<()> {
-    let wal = WalEngine::open()?;
-    let baseline = scan_wal()?;
-    let shared_wal = Arc::new(Mutex::new(wal));
-    let start = Instant::now();
-    let mut workers = Vec::with_capacity(THREAD_COUNT as usize);
-    let writes_per_thread = WRITE_COUNT / THREAD_COUNT;
+    let server = WsServer::bind(SERVER_ADDRESS)?;
+    let initial_occupancy = server.index_occupancy()?;
+    let server_thread = thread::spawn(move || server.run());
 
-    for worker_id in 0..THREAD_COUNT {
-        let shared_wal = Arc::clone(&shared_wal);
-        workers.push(thread::spawn(move || -> io::Result<()> {
-            for sequence in 0..writes_per_thread {
-                let frame = SensorFrame::new(
-                    worker_id + 1,
-                    u64::from(sequence),
-                    3_300 + worker_id,
-                    100 + sequence % 500,
-                );
-                let mut wal = shared_wal
-                    .lock()
-                    .map_err(|_| io::Error::other("WAL mutex poisoned"))?;
-                wal.append_frame(&frame)?;
-            }
-            Ok(())
+    run_stress_clients()?;
+    verify_health(initial_occupancy)?;
+    drop(server_thread);
+
+    println!(
+        "WebSocket stress test passed: {} valid and {} corrupted frames across {CLIENT_COUNT} clients.",
+        CLIENT_COUNT as u64 * VALID_FRAMES_PER_CLIENT,
+        CLIENT_COUNT as u64 * (VALID_FRAMES_PER_CLIENT / CORRUPT_INTERVAL)
+    );
+    Ok(())
+}
+
+fn run_stress_clients() -> io::Result<()> {
+    let mut clients = Vec::with_capacity(CLIENT_COUNT as usize);
+    for client_id in 1..=CLIENT_COUNT {
+        clients.push(thread::spawn(move || {
+            run_client(client_id, VALID_FRAMES_PER_CLIENT)
         }));
     }
 
-    for worker in workers {
-        worker
+    for client in clients {
+        client
             .join()
-            .map_err(|_| io::Error::other("writer thread panicked"))??;
+            .map_err(|_| io::Error::other("stress-test client panicked"))??;
     }
+    Ok(())
+}
 
-    {
-        let mut wal = shared_wal
-            .lock()
-            .map_err(|_| io::Error::other("WAL mutex poisoned"))?;
-        wal.flush()?;
-        if wal.index().len() > MAX_INDEX_ENTRIES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "bounded index exceeded its configured capacity",
-            ));
-        }
-        for worker_id in 0..THREAD_COUNT {
-            let timestamp = u64::from(writes_per_thread - 1);
-            let offset = wal.index().get(worker_id + 1, timestamp).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "new frame missing from index")
-            })?;
-            verify_indexed_frame(offset, worker_id + 1, timestamp)?;
-        }
-    }
-    let elapsed = start.elapsed();
-    drop(shared_wal);
-
-    let final_scan = scan_wal()?;
-    if final_scan.valid != baseline.valid + u64::from(WRITE_COUNT)
-        || final_scan.corrupt != baseline.corrupt
+fn run_client(client_id: u32, frame_count: u64) -> io::Result<()> {
+    let mut stream = TcpStream::connect(SERVER_ADDRESS)?;
+    stream.write_all(
+        b"GET / HTTP/1.1\r\nHost: 127.0.0.1:9001\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    )?;
+    let response = read_until_headers_end(&mut stream)?;
+    let response = std::str::from_utf8(&response).map_err(|_| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            "invalid WebSocket handshake response",
+        )
+    })?;
+    if !response.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+        || !response.contains(&format!(
+            "Sec-WebSocket-Accept: {}\r\n",
+            websocket_accept("dGhlIHNhbXBsZSBub25jZQ==")
+        ))
     {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+            ErrorKind::InvalidData,
+            "server returned an invalid WebSocket handshake",
+        ));
+    }
+
+    let mut mask_sequence = 0_u32;
+    for sequence in 0..frame_count {
+        let frame = SensorFrame::new(client_id, sequence, 3_300, 125);
+        let bytes = frame.to_bytes();
+        send_masked_frame(&mut stream, 0x2, true, &bytes, mask_sequence)?;
+        mask_sequence = mask_sequence.wrapping_add(1);
+        verify_acknowledgement(&mut stream, client_id, 0)?;
+
+        if sequence % CORRUPT_INTERVAL == 0 {
+            let mut corrupted = bytes;
+            corrupted[23] ^= 0x01;
+            send_masked_frame(&mut stream, 0x2, true, &corrupted, mask_sequence)?;
+            mask_sequence = mask_sequence.wrapping_add(1);
+            verify_acknowledgement(&mut stream, client_id, 1)?;
+        }
+    }
+
+    stream.write_all(&[0x88, 0x80, 1, 2, 3, 4])?;
+    stream.flush()
+}
+
+fn send_masked_frame(
+    stream: &mut TcpStream,
+    opcode: u8,
+    fin: bool,
+    payload: &[u8],
+    mask_sequence: u32,
+) -> io::Result<()> {
+    let mut header = vec![(if fin { 0x80 } else { 0 }) | opcode];
+    match payload.len() {
+        length @ 0..=125 => header.push(0x80 | length as u8),
+        length @ 126..=65_535 => {
+            header.push(0x80 | 126);
+            header.extend_from_slice(&(length as u16).to_be_bytes());
+        }
+        length => {
+            header.push(0x80 | 127);
+            header.extend_from_slice(&(length as u64).to_be_bytes());
+        }
+    }
+    let mask = mask_sequence.to_be_bytes();
+    header.extend_from_slice(&mask);
+    stream.write_all(&header)?;
+    let masked: Vec<u8> = payload
+        .iter()
+        .enumerate()
+        .map(|(index, byte)| byte ^ mask[index % mask.len()])
+        .collect();
+    stream.write_all(&masked)?;
+    stream.flush()
+}
+
+fn verify_acknowledgement(
+    stream: &mut TcpStream,
+    expected_device_id: u32,
+    expected_status: u16,
+) -> io::Result<()> {
+    let mut header = [0_u8; 2];
+    stream.read_exact(&mut header)?;
+    if header[0] != 0x82 || header[1] & 0x80 != 0 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "server returned an invalid acknowledgement frame",
+        ));
+    }
+    let mut acknowledgement = [0_u8; 8];
+    match header[1] & 0x7F {
+        8 => stream.read_exact(&mut acknowledgement)?,
+        126 => {
+            let mut length = [0; 2];
+            stream.read_exact(&mut length)?;
+            if u16::from_be_bytes(length) != 8 {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "server returned an invalid acknowledgement length",
+                ));
+            }
+            stream.read_exact(&mut acknowledgement)?;
+        }
+        _ => {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "server returned an invalid acknowledgement length",
+            ));
+        }
+    }
+
+    let device_id = u32::from_be_bytes(acknowledgement[2..6].try_into().unwrap());
+    let status = u16::from_be_bytes(acknowledgement[6..8].try_into().unwrap());
+    if acknowledgement[0..2] != [0xAC, 0x01]
+        || device_id != expected_device_id
+        || status != expected_status
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "server acknowledgement did not match the sensor frame",
+        ));
+    }
+    Ok(())
+}
+
+fn read_until_headers_end(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut byte = [0_u8; 1];
+    while bytes.len() < 16 * 1024 {
+        match stream.read(&mut byte)? {
+            0 => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "incomplete HTTP response",
+                ));
+            }
+            _ => bytes.push(byte[0]),
+        }
+        if bytes.ends_with(b"\r\n\r\n") {
+            return Ok(bytes);
+        }
+    }
+    Err(io::Error::new(
+        ErrorKind::InvalidData,
+        "HTTP response headers exceed the configured limit",
+    ))
+}
+
+fn verify_health(initial_occupancy: usize) -> io::Result<()> {
+    let mut stream = TcpStream::connect(SERVER_ADDRESS)?;
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:9001\r\nConnection: close\r\n\r\n")?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response)?;
+    let response = std::str::from_utf8(&response)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "health response is not UTF-8"))?;
+    let (headers, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "malformed health response"))?;
+    if !headers.starts_with("HTTP/1.1 200 OK\r\n") {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "health endpoint returned a non-success status",
+        ));
+    }
+
+    let expected_frames = u64::from(CLIENT_COUNT) * VALID_FRAMES_PER_CLIENT;
+    let expected_corrupt = expected_frames / CORRUPT_INTERVAL;
+    let expected_occupancy = (initial_occupancy + expected_frames as usize).min(MAX_INDEX_ENTRIES);
+    let total = json_integer(body, "total_frames_ingested")?;
+    let corrupted = json_integer(body, "corrupted_frames_dropped")?;
+    let occupancy = json_integer(body, "index_occupancy")?;
+    if total != expected_frames
+        || corrupted != expected_corrupt
+        || occupancy != expected_occupancy as u64
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
             format!(
-                "WAL verification failed: valid {} -> {}, corrupt {} -> {}",
-                baseline.valid, final_scan.valid, baseline.corrupt, final_scan.corrupt
+                "unexpected health metrics: total={total}, corrupted={corrupted}, occupancy={occupancy}"
             ),
         ));
     }
-
-    println!("Appended and CRC-verified {WRITE_COUNT} frames across {THREAD_COUNT} threads.");
-    println!("Elapsed: {:.3?}", elapsed);
-    match peak_memory_bytes() {
-        Some(bytes) => println!("Peak process memory: {:.2} MiB", bytes as f64 / 1_048_576.0),
-        None => {
-            let estimate = MAX_INDEX_ENTRIES * size_of::<IndexEntry>()
-                + 8 * 1024
-                + THREAD_COUNT as usize * size_of::<thread::JoinHandle<()>>();
-            println!(
-                "Estimated peak tracked memory: {:.2} MiB (index, WAL buffer, thread handles)",
-                estimate as f64 / 1_048_576.0
-            );
-        }
-    }
     Ok(())
 }
 
-struct WalScan {
-    valid: u64,
-    corrupt: u64,
-}
-
-fn scan_wal() -> io::Result<WalScan> {
-    let mut file = File::open(WAL_PATH)?;
-    let mut bytes = [0; SENSOR_FRAME_SIZE];
-    let mut valid = 0;
-    let mut corrupt = 0;
-    loop {
-        match file.read_exact(&mut bytes) {
-            Ok(()) => {
-                if SensorFrame::from_bytes(&bytes).is_ok() {
-                    valid += 1;
-                } else {
-                    corrupt += 1;
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(WalScan { valid, corrupt })
-}
-
-fn verify_indexed_frame(offset: u64, device_id: u32, timestamp_ms: u64) -> io::Result<()> {
-    let mut file = File::open(WAL_PATH)?;
-    file.seek(SeekFrom::Start(offset))?;
-    let mut bytes = [0; SENSOR_FRAME_SIZE];
-    file.read_exact(&mut bytes)?;
-    let frame = SensorFrame::from_bytes(&bytes)
-        .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
-    if frame.device_id != device_id || frame.timestamp_ms != timestamp_ms {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "index offset points to a different sensor frame",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn peak_memory_bytes() -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let high_water_kib = status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmHWM:"))?
-        .split_whitespace()
-        .next()?
-        .parse::<u64>()
-        .ok()?;
-    Some(high_water_kib * 1024)
-}
-
-#[cfg(windows)]
-fn peak_memory_bytes() -> Option<u64> {
-    use std::ffi::c_void;
-
-    #[repr(C)]
-    struct ProcessMemoryCounters {
-        cb: u32,
-        page_fault_count: u32,
-        peak_working_set_size: usize,
-        working_set_size: usize,
-        quota_peak_paged_pool_usage: usize,
-        quota_paged_pool_usage: usize,
-        quota_peak_non_paged_pool_usage: usize,
-        quota_non_paged_pool_usage: usize,
-        pagefile_usage: usize,
-        peak_pagefile_usage: usize,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentProcess() -> *mut c_void;
-    }
-    #[link(name = "psapi")]
-    unsafe extern "system" {
-        fn GetProcessMemoryInfo(
-            process: *mut c_void,
-            counters: *mut ProcessMemoryCounters,
-            size: u32,
-        ) -> i32;
-    }
-
-    let mut counters = ProcessMemoryCounters {
-        cb: size_of::<ProcessMemoryCounters>() as u32,
-        page_fault_count: 0,
-        peak_working_set_size: 0,
-        working_set_size: 0,
-        quota_peak_paged_pool_usage: 0,
-        quota_paged_pool_usage: 0,
-        quota_peak_non_paged_pool_usage: 0,
-        quota_non_paged_pool_usage: 0,
-        pagefile_usage: 0,
-        peak_pagefile_usage: 0,
-    };
-    let succeeded = unsafe {
-        GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            &mut counters,
-            size_of::<ProcessMemoryCounters>() as u32,
-        )
-    };
-    (succeeded != 0).then_some(counters.peak_working_set_size as u64)
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-fn peak_memory_bytes() -> Option<u64> {
-    None
+fn json_integer(body: &str, key: &str) -> io::Result<u64> {
+    let field = format!("\"{key}\":");
+    let value = body
+        .split_once(&field)
+        .map(|(_, value)| value)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "health metric is missing"))?;
+    let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+    digits
+        .parse()
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "health metric is not an integer"))
 }

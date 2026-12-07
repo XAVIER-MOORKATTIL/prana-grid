@@ -37,11 +37,28 @@ impl BoundedIndex {
     }
 
     pub fn get(&self, device_id: u32, timestamp_ms: u64) -> Option<u64> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|entry| entry.device_id == device_id && entry.timestamp_ms == timestamp_ms)
-            .map(|entry| entry.wal_offset)
+        if self.entries.len() < MAX_INDEX_ENTRIES {
+            return self
+                .entries
+                .iter()
+                .rev()
+                .find(|entry| entry.device_id == device_id && entry.timestamp_ms == timestamp_ms)
+                .map(|entry| entry.wal_offset);
+        }
+
+        let mut slot = (self.next_slot + self.entries.len() - 1) % self.entries.len();
+        for _ in 0..self.entries.len() {
+            let entry = self.entries[slot];
+            if entry.device_id == device_id && entry.timestamp_ms == timestamp_ms {
+                return Some(entry.wal_offset);
+            }
+            slot = if slot == 0 {
+                self.entries.len() - 1
+            } else {
+                slot - 1
+            };
+        }
+        None
     }
 
     pub fn len(&self) -> usize {
@@ -81,5 +98,18 @@ mod tests {
         index.insert(3, 42, 48);
 
         assert_eq!(index.get(3, 42), Some(48));
+    }
+
+    #[test]
+    fn duplicate_keys_resolve_correctly_after_ring_wraparound() {
+        let mut index = BoundedIndex::new();
+        index.insert(9, 0, 0);
+        index.insert(3, 42, 24);
+        for timestamp in 2..MAX_INDEX_ENTRIES as u64 {
+            index.insert(1, timestamp, timestamp * 24);
+        }
+        index.insert(3, 42, 24_000_000);
+
+        assert_eq!(index.get(3, 42), Some(24_000_000));
     }
 }
