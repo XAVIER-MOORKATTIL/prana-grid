@@ -20,6 +20,25 @@ const CORRUPT_INTERVAL: u64 = 20;
 
 fn main() -> io::Result<()> {
     let server = WsServer::bind(SERVER_ADDRESS)?;
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments.iter().any(|argument| argument == "--simulate") {
+        if arguments.len() != 1 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "the --simulate option cannot be combined with other arguments",
+            ));
+        }
+        println!(
+            "Prana-Grid dashboard and 50 Hz telemetry simulator listening on http://{SERVER_ADDRESS}"
+        );
+        return server.run_with_simulation();
+    }
+    if !arguments.is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "unknown argument; supported option: --simulate",
+        ));
+    }
     let initial_occupancy = server.index_occupancy()?;
     let server_thread = thread::spawn(move || server.run());
 

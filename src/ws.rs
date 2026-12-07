@@ -3,6 +3,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::crypto::websocket_accept;
 use crate::protocol::{SENSOR_FRAME_SIZE, SensorFrame};
@@ -12,11 +13,22 @@ const MAX_HTTP_HEADER_SIZE: usize = 16 * 1024;
 const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 const ACK_VALID: u16 = 0;
 const ACK_CORRUPT: u16 = 1;
+const STATIC_FILES: &[(&str, &str, &str)] = &[
+    ("/", "web/index.html", "text/html; charset=utf-8"),
+    ("/index.html", "web/index.html", "text/html; charset=utf-8"),
+    (
+        "/app.js",
+        "web/app.js",
+        "application/javascript; charset=utf-8",
+    ),
+    ("/prana_dsp.wasm", "web/prana_dsp.wasm", "application/wasm"),
+];
 
 struct SharedState {
     wal: Mutex<WalEngine>,
     total_frames_ingested: AtomicU64,
     corrupted_frames_dropped: AtomicU64,
+    subscribers: Mutex<Vec<Arc<Mutex<TcpStream>>>>,
 }
 
 pub struct WsServer {
@@ -34,6 +46,7 @@ impl WsServer {
                 wal: Mutex::new(wal),
                 total_frames_ingested: AtomicU64::new(0),
                 corrupted_frames_dropped: AtomicU64::new(0),
+                subscribers: Mutex::new(Vec::new()),
             }),
         })
     }
@@ -63,6 +76,12 @@ impl WsServer {
         }
         Ok(())
     }
+
+    pub fn run_with_simulation(self) -> io::Result<()> {
+        let state = Arc::clone(&self.state);
+        thread::spawn(move || simulate_telemetry(&state));
+        self.run()
+    }
 }
 
 fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<()> {
@@ -79,13 +98,23 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
         return write_health_response(&mut stream, state);
     }
 
+    let upgrade_requested = headers
+        .get("upgrade")
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    if !upgrade_requested {
+        return serve_static(&mut stream, request_line);
+    }
+
+    let path = match request_line {
+        "GET / HTTP/1.1" => "/",
+        "GET /stream HTTP/1.1" => "/stream",
+        _ => "",
+    };
     let key = headers
         .get("sec-websocket-key")
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "missing WebSocket key"))?;
-    let valid_upgrade = request_line == "GET / HTTP/1.1"
-        && headers
-            .get("upgrade")
-            .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+        .map(String::as_str)
+        .unwrap_or("");
+    let valid_upgrade = !path.is_empty()
         && headers.get("connection").is_some_and(|value| {
             value
                 .split(',')
@@ -107,7 +136,46 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
     )?;
     stream.flush()?;
-    handle_websocket(&mut stream, state)
+    if path == "/stream" {
+        handle_dashboard(&mut stream, state)
+    } else {
+        handle_websocket(&mut stream, state)
+    }
+}
+
+fn serve_static(stream: &mut TcpStream, request_line: &str) -> io::Result<()> {
+    if !request_line.starts_with("GET ") || !request_line.ends_with(" HTTP/1.1") {
+        return write_http_error(stream, "405 Method Not Allowed");
+    }
+    let path = &request_line[4..request_line.len() - " HTTP/1.1".len()];
+    let Some((_, file_path, content_type)) =
+        STATIC_FILES.iter().find(|(route, _, _)| *route == path)
+    else {
+        return write_http_error(stream, "404 Not Found");
+    };
+
+    match std::fs::read(file_path) {
+        Ok(body) => {
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )?;
+            stream.write_all(&body)?;
+            stream.flush()
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            write_http_error(stream, "404 Not Found")
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_http_error(stream: &mut TcpStream, status: &str) -> io::Result<()> {
+    stream.write_all(
+        format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(),
+    )?;
+    stream.flush()
 }
 
 fn read_http_headers(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
@@ -318,19 +386,7 @@ fn process_binary_message(
         .unwrap_or(0);
     let status = if let Ok(bytes) = <&[u8; SENSOR_FRAME_SIZE]>::try_from(payload) {
         if let Ok(frame) = SensorFrame::from_bytes(bytes) {
-            let mut wal = state
-                .wal
-                .lock()
-                .map_err(|_| io::Error::other("WAL mutex poisoned"))?;
-            let offset = wal.append_frame(&frame)?;
-            wal.flush()?;
-            if wal.index().get(frame.device_id, frame.timestamp_ms) != Some(offset) {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    "WAL index does not contain the committed sensor frame",
-                ));
-            }
-            state.total_frames_ingested.fetch_add(1, Ordering::Relaxed);
+            ingest_frame(state, &frame)?;
             ACK_VALID
         } else {
             state
@@ -350,6 +406,129 @@ fn process_binary_message(
     acknowledgement[2..6].copy_from_slice(&device_id.to_be_bytes());
     acknowledgement[6..8].copy_from_slice(&status.to_be_bytes());
     write_server_frame(stream, 0x2, &acknowledgement)
+}
+
+fn ingest_frame(state: &SharedState, frame: &SensorFrame) -> io::Result<()> {
+    {
+        let mut wal = state
+            .wal
+            .lock()
+            .map_err(|_| io::Error::other("WAL mutex poisoned"))?;
+        let offset = wal.append_frame(frame)?;
+        wal.flush()?;
+        if wal.index().get(frame.device_id, frame.timestamp_ms) != Some(offset) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "WAL index does not contain the committed sensor frame",
+            ));
+        }
+    }
+    state.total_frames_ingested.fetch_add(1, Ordering::Relaxed);
+    broadcast_frame(state, &frame.to_bytes())
+}
+
+fn broadcast_frame(state: &SharedState, bytes: &[u8; SENSOR_FRAME_SIZE]) -> io::Result<()> {
+    let subscribers = state
+        .subscribers
+        .lock()
+        .map_err(|_| io::Error::other("dashboard subscriber mutex poisoned"))?
+        .clone();
+    let mut disconnected = Vec::new();
+    for subscriber in subscribers {
+        let mut stream = subscriber
+            .lock()
+            .map_err(|_| io::Error::other("dashboard stream mutex poisoned"))?;
+        if let Err(error) = write_server_frame(&mut stream, 0x2, bytes) {
+            eprintln!("Dashboard subscriber disconnected during broadcast: {error}");
+            disconnected.push(Arc::clone(&subscriber));
+        }
+    }
+    if !disconnected.is_empty() {
+        let mut subscribers = state
+            .subscribers
+            .lock()
+            .map_err(|_| io::Error::other("dashboard subscriber mutex poisoned"))?;
+        subscribers.retain(|subscriber| {
+            !disconnected
+                .iter()
+                .any(|closed| Arc::ptr_eq(subscriber, closed))
+        });
+    }
+    Ok(())
+}
+
+fn handle_dashboard(stream: &mut TcpStream, state: &SharedState) -> io::Result<()> {
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let sender = Arc::new(Mutex::new(stream.try_clone()?));
+    state
+        .subscribers
+        .lock()
+        .map_err(|_| io::Error::other("dashboard subscriber mutex poisoned"))?
+        .push(Arc::clone(&sender));
+
+    let result = loop {
+        let frame = match read_client_frame(stream) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break Ok(()),
+            Err(error) => break Err(error),
+        };
+        match frame.opcode {
+            0x8 => match sender.lock() {
+                Ok(mut sender) => break write_server_frame(&mut sender, 0x8, &frame.payload),
+                Err(_) => break Err(io::Error::other("dashboard stream mutex poisoned")),
+            },
+            0x9 => match sender.lock() {
+                Ok(mut sender) => {
+                    if let Err(error) = write_server_frame(&mut sender, 0xA, &frame.payload) {
+                        break Err(error);
+                    }
+                }
+                Err(_) => break Err(io::Error::other("dashboard stream mutex poisoned")),
+            },
+            0xA => {}
+            _ => {
+                break Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "dashboard WebSocket is read-only",
+                ));
+            }
+        }
+    };
+    state
+        .subscribers
+        .lock()
+        .map_err(|_| io::Error::other("dashboard subscriber mutex poisoned"))?
+        .retain(|subscriber| !Arc::ptr_eq(subscriber, &sender));
+    result
+}
+
+fn simulate_telemetry(state: &SharedState) {
+    const SAMPLE_RATE: f32 = 1024.0;
+    let start = Instant::now();
+    let mut sequence = 0_u64;
+    loop {
+        let phase = std::f32::consts::TAU * 50.0 * sequence as f32 / SAMPLE_RATE;
+        let voltage = 230_000.0
+            + 23_000.0 * phase.sin()
+            + 2_300.0 * (3.0 * phase).sin()
+            + 1_150.0 * (5.0 * phase).sin();
+        let current = 12_000.0 + 1_200.0 * (phase - 0.2).sin();
+        let frame = SensorFrame::new(
+            1,
+            sequence.saturating_mul(1_000) / SAMPLE_RATE as u64,
+            voltage.round() as u32,
+            current.round() as u32,
+        );
+        if let Err(error) = ingest_frame(state, &frame) {
+            eprintln!("Telemetry simulation stopped: {error}");
+            return;
+        }
+        sequence = sequence.wrapping_add(1);
+        let deadline = start + Duration::from_secs_f64(sequence as f64 / f64::from(SAMPLE_RATE));
+        if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
+            thread::sleep(wait);
+        }
+    }
 }
 
 fn write_server_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> io::Result<()> {
@@ -431,6 +610,7 @@ mod tests {
             wal: Mutex::new(WalEngine::open_path(&path).unwrap()),
             total_frames_ingested: Default::default(),
             corrupted_frames_dropped: Default::default(),
+            subscribers: Mutex::new(Vec::new()),
         });
         let (mut client, mut server) = connected_streams();
         let server_state = Arc::clone(&state);
