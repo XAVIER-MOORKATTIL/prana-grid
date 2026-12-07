@@ -5,7 +5,7 @@ mod wal;
 mod ws;
 
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,14 +15,12 @@ use protocol::SensorFrame;
 use wal::JITTER_WINDOW_FRAMES;
 use ws::WsServer;
 
-const SERVER_ADDRESS: &str = "127.0.0.1:9001";
 const CLIENT_COUNT: u32 = 4;
 const VALID_FRAMES_PER_CLIENT: u64 = 2_500;
 const CORRUPT_INTERVAL: u64 = 20;
 
 fn main() -> io::Result<()> {
-    let server_address =
-        std::env::var("PRANA_GRID_ADDRESS").unwrap_or_else(|_| SERVER_ADDRESS.to_owned());
+    let server_address = WsServer::bind_address_from_env();
     let server = WsServer::bind(&server_address)?;
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.iter().any(|argument| argument == "--serve") {
@@ -65,11 +63,13 @@ fn main() -> io::Result<()> {
             "unknown argument; supported options: --serve, --simulate, --chaos",
         ));
     }
+    let client_address =
+        SocketAddr::new(Ipv4Addr::LOCALHOST.into(), server.local_addr()?.port()).to_string();
     let initial_occupancy = server.index_occupancy()?;
     let server_thread = thread::spawn(move || server.run());
 
-    run_stress_clients()?;
-    verify_health(initial_occupancy)?;
+    run_stress_clients(&client_address)?;
+    verify_health(initial_occupancy, &client_address)?;
     drop(server_thread);
 
     println!(
@@ -80,11 +80,12 @@ fn main() -> io::Result<()> {
     Ok(())
 }
 
-fn run_stress_clients() -> io::Result<()> {
+fn run_stress_clients(server_address: &str) -> io::Result<()> {
     let mut clients = Vec::with_capacity(CLIENT_COUNT as usize);
     for client_id in 1..=CLIENT_COUNT {
+        let server_address = server_address.to_owned();
         clients.push(thread::spawn(move || {
-            run_client(client_id, VALID_FRAMES_PER_CLIENT)
+            run_client(client_id, VALID_FRAMES_PER_CLIENT, &server_address)
         }));
     }
 
@@ -96,14 +97,15 @@ fn run_stress_clients() -> io::Result<()> {
     Ok(())
 }
 
-fn run_client(client_id: u32, frame_count: u64) -> io::Result<()> {
+fn run_client(client_id: u32, frame_count: u64, server_address: &str) -> io::Result<()> {
     let start_timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|error| io::Error::other(format!("system clock is before UNIX epoch: {error}")))?
         .as_millis() as u64;
-    let mut stream = TcpStream::connect(SERVER_ADDRESS)?;
-    stream.write_all(
-        b"GET / HTTP/1.1\r\nHost: 127.0.0.1:9001\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    let mut stream = TcpStream::connect(server_address)?;
+    write!(
+        stream,
+        "GET / HTTP/1.1\r\nHost: {server_address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
     )?;
     let response = read_until_headers_end(&mut stream)?;
     let response = std::str::from_utf8(&response).map_err(|_| {
@@ -253,10 +255,12 @@ fn read_until_headers_end(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     ))
 }
 
-fn verify_health(initial_occupancy: usize) -> io::Result<()> {
-    let mut stream = TcpStream::connect(SERVER_ADDRESS)?;
-    stream
-        .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:9001\r\nConnection: close\r\n\r\n")?;
+fn verify_health(initial_occupancy: usize, server_address: &str) -> io::Result<()> {
+    let mut stream = TcpStream::connect(server_address)?;
+    write!(
+        stream,
+        "GET /health HTTP/1.1\r\nHost: {server_address}\r\nConnection: close\r\n\r\n"
+    )?;
     let mut response = Vec::new();
     stream.read_to_end(&mut response)?;
     let response = std::str::from_utf8(&response)

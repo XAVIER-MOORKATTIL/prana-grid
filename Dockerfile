@@ -11,8 +11,8 @@ COPY wasm-dsp/Cargo.toml wasm-dsp/Cargo.lock ./wasm-dsp/
 COPY wasm-dsp/src ./wasm-dsp/src
 COPY web ./web
 
-RUN cargo build --release --target x86_64-unknown-linux-musl \
-    && cargo build --manifest-path wasm-dsp/Cargo.toml --target wasm32-unknown-unknown --release \
+RUN cargo build --locked --release --target x86_64-unknown-linux-musl \
+    && cargo build --locked --manifest-path wasm-dsp/Cargo.toml --target wasm32-unknown-unknown --release \
     && cp target/wasm32-unknown-unknown/release/prana_dsp.wasm web/prana_dsp.wasm \
     && strip target/x86_64-unknown-linux-musl/release/prana-grid \
     && mkdir -p /runtime/data \
@@ -20,11 +20,10 @@ RUN cargo build --release --target x86_64-unknown-linux-musl \
 
 FROM scratch
 WORKDIR /app
-COPY --from=build --chown=65532:65532 /src/target/x86_64-unknown-linux-musl/release/prana-grid /prana-grid
+COPY --from=build --chown=65532:65532 /src/target/x86_64-unknown-linux-musl/release/prana-grid /usr/local/bin/prana-grid
 COPY --from=build --chown=65532:65532 /src/web /app/web
 COPY --from=build --chown=65532:65532 /runtime/data /app/data
-ENV PRANA_GRID_ADDRESS=0.0.0.0:9001
+ENV PORT=9001
 EXPOSE 9001
 USER 65532:65532
-ENTRYPOINT ["/prana-grid"]
-CMD ["--serve"]
+CMD ["/usr/local/bin/prana-grid", "--chaos"]

@@ -55,6 +55,15 @@ impl WsServer {
         })
     }
 
+    pub fn bind_address_from_env() -> String {
+        let port = std::env::var("PORT").ok();
+        resolve_bind_address(port, std::env::var("BIND_ADDR").ok())
+    }
+
+    pub fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
+        self.listener.local_addr()
+    }
+
     pub fn index_occupancy(&self) -> io::Result<usize> {
         let wal = self
             .state
@@ -92,6 +101,17 @@ impl WsServer {
         thread::spawn(move || simulate_chaotic_telemetry(&state));
         self.run()
     }
+}
+
+fn resolve_bind_address(port: Option<String>, bind_addr: Option<String>) -> String {
+    let bind_addr = bind_addr.unwrap_or_else(|| {
+        if port.is_some() {
+            "0.0.0.0".to_owned()
+        } else {
+            "127.0.0.1".to_owned()
+        }
+    });
+    format!("{bind_addr}:{}", port.unwrap_or_else(|| "9001".to_owned()))
 }
 
 fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<()> {
@@ -691,7 +711,20 @@ mod tests {
     use crate::protocol::SensorFrame;
     use crate::wal::WalEngine;
 
-    use super::{SharedState, handle_websocket, read_client_frame};
+    use super::{SharedState, handle_websocket, read_client_frame, resolve_bind_address};
+
+    #[test]
+    fn resolves_local_and_deployment_bind_addresses() {
+        assert_eq!(resolve_bind_address(None, None), "127.0.0.1:9001");
+        assert_eq!(
+            resolve_bind_address(Some("4321".to_owned()), None),
+            "0.0.0.0:4321"
+        );
+        assert_eq!(
+            resolve_bind_address(Some("4321".to_owned()), Some("127.0.0.2".to_owned())),
+            "127.0.0.2:4321"
+        );
+    }
 
     #[test]
     fn reads_masked_16_bit_and_64_bit_payload_lengths() {
