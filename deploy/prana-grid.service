@@ -1,0 +1,31 @@
+[Unit]
+Description=Prana-Grid telemetry dashboard
+After=network.target
+
+[Service]
+Type=simple
+User=prana-grid
+Group=prana-grid
+StateDirectory=prana-grid
+StateDirectoryMode=0750
+WorkingDirectory=/opt/prana-grid
+Environment=PRANA_GRID_WAL_PATH=/var/lib/prana-grid/prana.wal
+ExecStart=/usr/local/bin/prana-grid --serve
+Restart=on-failure
+RestartSec=3
+MemoryMax=256M
+MemorySwapMax=0
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

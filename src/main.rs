@@ -7,10 +7,12 @@ mod ws;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crypto::websocket_accept;
 use index::MAX_INDEX_ENTRIES;
 use protocol::SensorFrame;
+use wal::JITTER_WINDOW_FRAMES;
 use ws::WsServer;
 
 const SERVER_ADDRESS: &str = "127.0.0.1:9001";
@@ -19,8 +21,20 @@ const VALID_FRAMES_PER_CLIENT: u64 = 2_500;
 const CORRUPT_INTERVAL: u64 = 20;
 
 fn main() -> io::Result<()> {
-    let server = WsServer::bind(SERVER_ADDRESS)?;
+    let server_address =
+        std::env::var("PRANA_GRID_ADDRESS").unwrap_or_else(|_| SERVER_ADDRESS.to_owned());
+    let server = WsServer::bind(&server_address)?;
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments.iter().any(|argument| argument == "--serve") {
+        if arguments.len() != 1 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "the --serve option cannot be combined with other arguments",
+            ));
+        }
+        println!("Prana-Grid telemetry server listening on http://{server_address}");
+        return server.run();
+    }
     if arguments.iter().any(|argument| argument == "--simulate") {
         if arguments.len() != 1 {
             return Err(io::Error::new(
@@ -29,14 +43,26 @@ fn main() -> io::Result<()> {
             ));
         }
         println!(
-            "Prana-Grid dashboard and 50 Hz telemetry simulator listening on http://{SERVER_ADDRESS}"
+            "Prana-Grid dashboard and 50 Hz telemetry simulator listening on http://{server_address}"
         );
         return server.run_with_simulation();
+    }
+    if arguments.iter().any(|argument| argument == "--chaos") {
+        if arguments.len() != 1 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "the --chaos option cannot be combined with other arguments",
+            ));
+        }
+        println!(
+            "Prana-Grid chaos telemetry (40% random packet loss) listening on http://{server_address}"
+        );
+        return server.run_with_chaos();
     }
     if !arguments.is_empty() {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
-            "unknown argument; supported option: --simulate",
+            "unknown argument; supported options: --serve, --simulate, --chaos",
         ));
     }
     let initial_occupancy = server.index_occupancy()?;
@@ -71,6 +97,10 @@ fn run_stress_clients() -> io::Result<()> {
 }
 
 fn run_client(client_id: u32, frame_count: u64) -> io::Result<()> {
+    let start_timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| io::Error::other(format!("system clock is before UNIX epoch: {error}")))?
+        .as_millis() as u64;
     let mut stream = TcpStream::connect(SERVER_ADDRESS)?;
     stream.write_all(
         b"GET / HTTP/1.1\r\nHost: 127.0.0.1:9001\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
@@ -96,7 +126,12 @@ fn run_client(client_id: u32, frame_count: u64) -> io::Result<()> {
 
     let mut mask_sequence = 0_u32;
     for sequence in 0..frame_count {
-        let frame = SensorFrame::new(client_id, sequence, 3_300, 125);
+        let frame = SensorFrame::new(
+            client_id,
+            start_timestamp.saturating_add(sequence),
+            3_300,
+            125,
+        );
         let bytes = frame.to_bytes();
         send_masked_frame(&mut stream, 0x2, true, &bytes, mask_sequence)?;
         mask_sequence = mask_sequence.wrapping_add(1);
@@ -238,7 +273,10 @@ fn verify_health(initial_occupancy: usize) -> io::Result<()> {
 
     let expected_frames = u64::from(CLIENT_COUNT) * VALID_FRAMES_PER_CLIENT;
     let expected_corrupt = expected_frames / CORRUPT_INTERVAL;
-    let expected_occupancy = (initial_occupancy + expected_frames as usize).min(MAX_INDEX_ENTRIES);
+    let expected_committed =
+        expected_frames - u64::from(CLIENT_COUNT) * JITTER_WINDOW_FRAMES as u64;
+    let expected_occupancy =
+        (initial_occupancy + expected_committed as usize).min(MAX_INDEX_ENTRIES);
     let total = json_integer(body, "total_frames_ingested")?;
     let corrupted = json_integer(body, "corrupted_frames_dropped")?;
     let occupancy = json_integer(body, "index_occupancy")?;

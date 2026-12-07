@@ -3,7 +3,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::crypto::websocket_accept;
 use crate::protocol::{SENSOR_FRAME_SIZE, SensorFrame};
@@ -28,6 +28,8 @@ struct SharedState {
     wal: Mutex<WalEngine>,
     total_frames_ingested: AtomicU64,
     corrupted_frames_dropped: AtomicU64,
+    chaos_packets_attempted: AtomicU64,
+    chaos_packets_lost: AtomicU64,
     subscribers: Mutex<Vec<Arc<Mutex<TcpStream>>>>,
 }
 
@@ -46,6 +48,8 @@ impl WsServer {
                 wal: Mutex::new(wal),
                 total_frames_ingested: AtomicU64::new(0),
                 corrupted_frames_dropped: AtomicU64::new(0),
+                chaos_packets_attempted: AtomicU64::new(0),
+                chaos_packets_lost: AtomicU64::new(0),
                 subscribers: Mutex::new(Vec::new()),
             }),
         })
@@ -80,6 +84,12 @@ impl WsServer {
     pub fn run_with_simulation(self) -> io::Result<()> {
         let state = Arc::clone(&self.state);
         thread::spawn(move || simulate_telemetry(&state));
+        self.run()
+    }
+
+    pub fn run_with_chaos(self) -> io::Result<()> {
+        let state = Arc::clone(&self.state);
+        thread::spawn(move || simulate_chaotic_telemetry(&state));
         self.run()
     }
 }
@@ -218,14 +228,23 @@ fn parse_headers<'a>(
 }
 
 fn write_health_response(stream: &mut TcpStream, state: &SharedState) -> io::Result<()> {
-    let index_occupancy = state
+    let wal = state
         .wal
         .lock()
-        .map_err(|_| io::Error::other("WAL mutex poisoned"))?
-        .index()
-        .len();
+        .map_err(|_| io::Error::other("WAL mutex poisoned"))?;
+    let index_occupancy = wal.index().len();
+    let out_of_order_recovered = wal.out_of_order_recovered();
+    let sequence_gaps_detected = wal.sequence_gaps_detected();
+    drop(wal);
+    let chaos_packets_attempted = state.chaos_packets_attempted.load(Ordering::Relaxed);
+    let chaos_packets_lost = state.chaos_packets_lost.load(Ordering::Relaxed);
+    let packet_loss_percent = if chaos_packets_attempted == 0 {
+        0.0
+    } else {
+        chaos_packets_lost as f64 * 100.0 / chaos_packets_attempted as f64
+    };
     let body = format!(
-        "{{\"total_frames_ingested\":{},\"corrupted_frames_dropped\":{},\"index_occupancy\":{index_occupancy}}}",
+        "{{\"total_frames_ingested\":{},\"corrupted_frames_dropped\":{},\"index_occupancy\":{index_occupancy},\"out_of_order_recovered\":{out_of_order_recovered},\"sequence_gaps_detected\":{sequence_gaps_detected},\"chaos_packets_attempted\":{chaos_packets_attempted},\"chaos_packets_lost\":{chaos_packets_lost},\"packet_loss_percent\":{packet_loss_percent:.2}}}",
         state.total_frames_ingested.load(Ordering::Relaxed),
         state.corrupted_frames_dropped.load(Ordering::Relaxed)
     );
@@ -409,22 +428,34 @@ fn process_binary_message(
 }
 
 fn ingest_frame(state: &SharedState, frame: &SensorFrame) -> io::Result<()> {
-    {
+    let committed_frame = {
         let mut wal = state
             .wal
             .lock()
             .map_err(|_| io::Error::other("WAL mutex poisoned"))?;
-        let offset = wal.append_frame(frame)?;
-        wal.flush()?;
-        if wal.index().get(frame.device_id, frame.timestamp_ms) != Some(offset) {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "WAL index does not contain the committed sensor frame",
-            ));
+        let committed = wal.queue_frame(frame)?;
+        if let Some((committed_frame, offset)) = committed {
+            wal.flush()?;
+            if wal
+                .index()
+                .get(committed_frame.device_id, committed_frame.timestamp_ms)
+                != Some(offset)
+            {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "WAL index does not contain the committed sensor frame",
+                ));
+            }
+            Some(committed_frame)
+        } else {
+            None
         }
-    }
+    };
     state.total_frames_ingested.fetch_add(1, Ordering::Relaxed);
-    broadcast_frame(state, &frame.to_bytes())
+    if let Some(frame) = committed_frame {
+        broadcast_frame(state, &frame.to_bytes())?;
+    }
+    Ok(())
 }
 
 fn broadcast_frame(state: &SharedState, bytes: &[u8; SENSOR_FRAME_SIZE]) -> io::Result<()> {
@@ -505,6 +536,13 @@ fn handle_dashboard(stream: &mut TcpStream, state: &SharedState) -> io::Result<(
 fn simulate_telemetry(state: &SharedState) {
     const SAMPLE_RATE: f32 = 1024.0;
     let start = Instant::now();
+    let start_timestamp_ms = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(timestamp) => timestamp.as_millis() as u64,
+        Err(error) => {
+            eprintln!("Telemetry simulation cannot read system time: {error}");
+            return;
+        }
+    };
     let mut sequence = 0_u64;
     loop {
         let phase = std::f32::consts::TAU * 50.0 * sequence as f32 / SAMPLE_RATE;
@@ -515,7 +553,7 @@ fn simulate_telemetry(state: &SharedState) {
         let current = 12_000.0 + 1_200.0 * (phase - 0.2).sin();
         let frame = SensorFrame::new(
             1,
-            sequence.saturating_mul(1_000) / SAMPLE_RATE as u64,
+            start_timestamp_ms.saturating_add(sequence.saturating_mul(1_000) / SAMPLE_RATE as u64),
             voltage.round() as u32,
             current.round() as u32,
         );
@@ -528,6 +566,97 @@ fn simulate_telemetry(state: &SharedState) {
         if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
             thread::sleep(wait);
         }
+    }
+}
+
+fn simulate_chaotic_telemetry(state: &SharedState) {
+    const SAMPLE_RATE: f32 = 1024.0;
+    let start = Instant::now();
+    let start_timestamp_ms = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(timestamp) => timestamp.as_millis() as u64,
+        Err(error) => {
+            eprintln!("Chaos telemetry cannot read system time: {error}");
+            return;
+        }
+    };
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1, |duration| duration.as_nanos() as u64);
+    let mut random = ChaosRandom::new(seed);
+    let mut sequence = 0_u64;
+    let mut delayed_frame = None;
+    loop {
+        let phase = std::f32::consts::TAU * 50.0 * sequence as f32 / SAMPLE_RATE;
+        let voltage = 230_000.0
+            + 23_000.0 * phase.sin()
+            + 2_300.0 * (3.0 * phase).sin()
+            + 1_150.0 * (5.0 * phase).sin();
+        let current = 12_000.0 + 1_200.0 * (phase - 0.2).sin();
+        let frame = SensorFrame::new(
+            1,
+            start_timestamp_ms.saturating_add(sequence.saturating_mul(1_000) / SAMPLE_RATE as u64),
+            voltage.round() as u32,
+            current.round() as u32,
+        );
+        state
+            .chaos_packets_attempted
+            .fetch_add(1, Ordering::Relaxed);
+
+        if random.percent() < 40 {
+            state.chaos_packets_lost.fetch_add(1, Ordering::Relaxed);
+        } else if random.percent() < 2 {
+            ingest_corrupted_chaos_frame(state, &frame);
+        } else if let Some(delayed) = delayed_frame.take() {
+            if let Err(error) =
+                ingest_frame(state, &frame).and_then(|()| ingest_frame(state, &delayed))
+            {
+                eprintln!("Chaos telemetry stopped: {error}");
+                return;
+            }
+        } else if random.percent() < 25 {
+            delayed_frame = Some(frame);
+        } else if let Err(error) = ingest_frame(state, &frame) {
+            eprintln!("Chaos telemetry stopped: {error}");
+            return;
+        }
+
+        sequence = sequence.wrapping_add(1);
+        let deadline = start + Duration::from_secs_f64(sequence as f64 / f64::from(SAMPLE_RATE));
+        if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
+            thread::sleep(wait);
+        }
+    }
+}
+
+fn ingest_corrupted_chaos_frame(state: &SharedState, frame: &SensorFrame) {
+    let mut bytes = frame.to_bytes();
+    bytes[20] ^= 0x01;
+    if SensorFrame::from_bytes(&bytes).is_err() {
+        state
+            .corrupted_frames_dropped
+            .fetch_add(1, Ordering::Relaxed);
+        state.chaos_packets_lost.fetch_add(1, Ordering::Relaxed);
+    } else {
+        eprintln!("Chaos CRC32 corruption unexpectedly passed validation");
+    }
+}
+
+struct ChaosRandom(u64);
+
+impl ChaosRandom {
+    fn new(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn percent(&mut self) -> u64 {
+        self.next() % 100
     }
 }
 
@@ -610,6 +739,8 @@ mod tests {
             wal: Mutex::new(WalEngine::open_path(&path).unwrap()),
             total_frames_ingested: Default::default(),
             corrupted_frames_dropped: Default::default(),
+            chaos_packets_attempted: Default::default(),
+            chaos_packets_lost: Default::default(),
             subscribers: Mutex::new(Vec::new()),
         });
         let (mut client, mut server) = connected_streams();

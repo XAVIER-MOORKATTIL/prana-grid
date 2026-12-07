@@ -34,7 +34,7 @@
     main { padding: 24px 30px 32px; max-width: 1600px; margin: auto; }
     .overview {
       display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
+      grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: 12px;
       margin-bottom: 18px;
     }
@@ -86,6 +86,8 @@
     <section class="overview" aria-label="Live telemetry metrics">
       <div class="metric"><div class="label">Total harmonic distortion</div><div class="value"><span id="thd">--.-</span><span class="unit">%</span></div></div>
       <div class="metric"><div class="label">Render rate</div><div class="value"><span id="fps">--</span><span class="unit">FPS</span></div></div>
+      <div class="metric"><div class="label">OUT-OF-ORDER RECOVERED</div><div class="value"><span id="out-of-order">0</span><span class="unit">frames</span></div></div>
+      <div class="metric"><div class="label">PACKET LOSS</div><div class="value"><span id="packet-loss">0.00</span><span class="unit">%</span></div></div>
       <div class="metric"><div class="label">Packet drops</div><div class="value"><span id="drops">0</span><span class="unit">frames</span></div></div>
       <div class="metric"><div class="label">WAL ingestion</div><div class="value"><span id="ingestion">0</span><span class="unit">frames/s</span></div></div>
     </section>

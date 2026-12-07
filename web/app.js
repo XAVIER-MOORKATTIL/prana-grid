@@ -24,6 +24,8 @@ const ui = {
   connectionStatus: document.getElementById("connection-status"),
   thd: document.getElementById("thd"),
   fps: document.getElementById("fps"),
+  outOfOrder: document.getElementById("out-of-order"),
+  packetLoss: document.getElementById("packet-loss"),
   drops: document.getElementById("drops"),
   ingestion: document.getElementById("ingestion"),
   clock: document.getElementById("clock")
@@ -210,9 +212,14 @@ async function updateIngestionRate() {
       const response = await fetch("/health", { cache: "no-store" });
       if (!response.ok) throw new Error(`Health request failed: HTTP ${response.status}`);
       const health = await response.json();
+      if (!Number.isFinite(health.out_of_order_recovered) || !Number.isFinite(health.packet_loss_percent)) {
+        throw new Error("Health response is missing dashboard telemetry counters");
+      }
       if (previousTotal !== null) {
         ui.ingestion.textContent = String(Math.max(0, health.total_frames_ingested - previousTotal));
       }
+      ui.outOfOrder.textContent = String(health.out_of_order_recovered);
+      ui.packetLoss.textContent = health.packet_loss_percent.toFixed(2);
       previousTotal = health.total_frames_ingested;
     } catch (error) {
       console.error("Unable to read ingestion metrics:", error);
