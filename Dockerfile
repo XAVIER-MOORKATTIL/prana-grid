@@ -13,7 +13,7 @@ COPY web ./web
 
 RUN cargo build --locked --release --target x86_64-unknown-linux-musl \
     && cargo build --locked --manifest-path wasm-dsp/Cargo.toml --target wasm32-unknown-unknown --release \
-    && cp target/wasm32-unknown-unknown/release/prana_dsp.wasm web/prana_dsp.wasm \
+    && cp wasm-dsp/target/wasm32-unknown-unknown/release/prana_dsp.wasm web/prana_dsp.wasm \
     && strip target/x86_64-unknown-linux-musl/release/prana-grid \
     && mkdir -p /runtime/data \
     && chown 65532:65532 /runtime/data
